@@ -1,0 +1,35 @@
+{
+  "next_id": 4,
+  "memory": {
+    "1": {
+      "temp": "∞",
+      "initial_temp": 100,
+      "tags": [
+        "用户",
+        "环境"
+      ],
+      "pin": true,
+      "created_at": 1789042015.5348258,
+      "last_accessed": 1789042015.5348263
+    },
+    "2": {
+      "temp": 5.953855510552938,
+      "initial_temp": 100,
+      "tags": [],
+      "pin": false,
+      "created_at": 1789042015.6736543,
+      "last_accessed": 1789042015.6736546
+    },
+    "3": {
+      "temp": 5.953855510552938,
+      "initial_temp": 100,
+      "tags": [
+        "项目",
+        "网络扫描"
+      ],
+      "pin": false,
+      "created_at": 1789042015.926656,
+      "last_accessed": 1789042015.926656
+    }
+  }
+}
