@@ -32,7 +32,7 @@
 [CmdletBinding()]
 param(
     # 扫描网段, 支持三种写法: '192.168.1' / '192.168.1.0/24' / '192.168.1/24' (仅 /24)
-    [string[]]$Networks = @('192.168.1', '192.168.2', '192.168.3'),
+    [string[]]$Networks = @(),                 # 迭代4-O: 空 = 自动发现本机直连网段(见 Phase 0)
     [int]$StartIp = 1,                 # 每网段起始 IP
     [int]$EndIp = 254,                 # 每网段结束 IP
     # TCP 指纹端口(以摄像头/监控强特征端口为主, 可自由增删)
@@ -336,6 +336,121 @@ $script:WsProbeTemplate = @'
 # ================= 工具函数 =================
 
 # 网段写法归一化: '192.168.1' / '192.168.1.0/24' / '192.168.1/24' → '192.168.1'
+# ============================================================================
+#  迭代4-M: ARP/MAC 采集 + OUI 厂商参考库 + 被动信标监听(半死设备发现)
+#  半死判据: ① ARP 表有但 ICMP 不通(网卡活/IP 层死) ② 被动收到信标但主动扫描无响应(只发不收)
+# ============================================================================
+$script:OuiDb = @{
+    '00-2c-6a' = 'Topsee 天视通(实证)'
+    '44-19-b6' = 'Hikvision 海康(参考)'
+    'c0-56-e3' = 'Hikvision 海康(参考)'
+    'bc-ad-28' = 'Uniview 宇视(参考)'
+    '3c-ef-8c' = 'Dahua 大华(参考)'
+    'e8-9a-8f' = 'Dahua 大华(参考)'
+    'a0-bd-1d' = 'Dahua 大华(参考)'
+    '18-55-2f' = 'XM 雄迈/海思系(参考)'
+    '34-95-18' = 'XM 雄迈/海思系(参考)'
+    '00-e0-4c' = 'Realtek(常见于PC/软路由)'
+}
+
+function Resolve-MacVendor {
+    <# MAC(OUI 前 3 字节) → 厂商参考; 未知返回 $null. 标注"参考"因 OUI 库手工维护非全量 #>
+    param([string]$Mac)
+    if (-not $Mac) { return $null }
+    $key = ($Mac -replace ':', '-').ToLower()
+    if ($key.Length -ge 8) { $key = $key.Substring(0, 8) }
+    return $script:OuiDb[$key]
+}
+
+function Get-DeviceArpTable {
+    <# 解析系统 ARP 表 → @{ip=mac}(小写 xx-xx 归一).
+        ICMP 阶段的并发 ping 已触发全网段 ARP 请求: 半死设备(网卡活/IP 层死)会在此表出现
+        但不进 ICMP 存活列表 → 差集即半死候选. 注意: 跨网段条目的 MAC 是网关的(仅同网段可采信) #>
+    $map = @{}
+    $out = @()
+    try { $out = @(arp -a 2>$null) } catch { return $map }
+    foreach ($line in $out) {
+        if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})\s+(\S+)') {
+            $ip = $Matches[1]; $mac = ($Matches[2] -replace ':', '-').ToLower()
+            if (-not $map.ContainsKey($ip)) { $map[$ip] = $mac }
+        }
+    }
+    return $map
+}
+
+function Start-CamBeaconListener {
+    <# 后台被动监听 UDP 广播信标(默认 3001 天视通系; 实证源端口 3030→广播 3001).
+        半死摄像头"只发不收": 主动探测全瞎, 但每 3s 广播信标, 源 IP 在 UDP 帧头.
+        每帧即时输出, 主流程可随时 Receive-Job -Keep 增量收割; 窗口到期自动收线.
+        绑定握手: ThreadJob 同进程传引用($state + ManualResetEventSlim), job 内绑定成败
+        Set() 通知主线程——冲突/2s 未握手 = 同步收尸返回 $null(降级, 不影响扫描).
+        (旧版预绑探测是赌时序: job 异步绑定, 极端时序下冲突者反咬死正主监听器) #>
+    param([int]$Port = 3001, [int]$WindowSec = 600)
+    $state = @{ Ok = $false }
+    $ready = [System.Threading.ManualResetEventSlim]::new($false)
+    $job = $null
+    try {
+        $job = Start-ThreadJob -Name ("CamBeacon$Port") -ScriptBlock {
+            param($port, $windowSec, $state, $ready)
+            try {
+                $udp = [System.Net.Sockets.UdpClient]::new($port, [System.Net.Sockets.AddressFamily]::InterNetwork)
+                $state.Ok = $true
+                $ready.Set()
+                try {
+                    $udp.Client.ReceiveTimeout = 1500
+                    $deadline = [DateTime]::UtcNow.AddSeconds($windowSec)
+                    while ([DateTime]::UtcNow -lt $deadline) {
+                        try {
+                            $ep = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
+                            $d = $udp.Receive([ref]$ep)
+                            if ($null -ne $d -and $d.Length -gt 0) {
+                                $n = [Math]::Min(64, $d.Length)
+                                $sb = [System.Text.StringBuilder]::new()
+                                for ($i = 0; $i -lt $n; $i++) {
+                                    $b = $d[$i]
+                                    if ($b -ge 32 -and $b -le 126) { [void]$sb.Append([char]$b) } else { [void]$sb.Append('.') }
+                                }
+                                $txt = $sb.ToString()
+                                $kind = '广播信标'
+                                if ($txt -match 'TOPSEE') { $kind = '天视通信标(XML_TOPSEE)' }
+                                elseif ($txt -match '^<\?xml|^<') { $kind = 'XML 信标' }
+                                [pscustomobject]@{
+                                    Src     = $ep.Address.ToString()
+                                    SrcPort = $ep.Port
+                                    DstPort = $port
+                                    Len     = $d.Length
+                                    Kind    = $kind
+                                    Sample  = $txt
+                                    Time    = (Get-Date).ToString('HH:mm:ss')
+                                }
+                            }
+                        } catch { }   # ReceiveTimeout → 窗口未满继续听
+                    }
+                } finally { $udp.Close() }
+            } catch {
+                $ready.Set()   # 绑定失败也放行握手, 主线程按 Ok=false 判降级
+            }
+        } -ArgumentList $Port, $WindowSec, $state, $ready
+        if (-not $ready.Wait(2000)) {
+            Stop-Job $job -ErrorAction SilentlyContinue
+            Remove-Job $job -Force -ErrorAction SilentlyContinue
+            Write-Warning ('Beacon 监听 2s 未完成绑定握手, 跳过(端口 ' + $Port + ')')
+            return $null
+        }
+        if (-not $state.Ok) {
+            $null = $job | Wait-Job -Timeout 3
+            Remove-Job $job -Force -ErrorAction SilentlyContinue
+            Write-Warning ('Beacon 端口 ' + $Port + ' 绑定失败(被占用?), 跳过被动监听')
+            return $null
+        }
+        return $job
+    } catch {
+        if ($job) { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
+        Write-Warning ('Beacon 监听器启动异常, 跳过: ' + $_.Exception.Message)
+        return $null
+    }
+}
+
 function Get-NormalizedPrefix {
     param([string]$Net)
     $n = $Net.Trim().TrimEnd('/')
@@ -347,7 +462,15 @@ function Get-NormalizedPrefix {
 
 # 获取本机落在扫描网段内的 IPv4 地址(用于 WS-Discovery 绑定发送接口)
 function Get-LocalScanIps {
-    param([string[]]$Prefixes)
+    param([string[]]$Prefixes, [switch]$All)
+    if ($All) {
+        # 迭代4-O: -All 返回本机全部直连 IPv4 网段前缀(如 192.168.2), 供默认网段自动发现
+        $pres = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notmatch '^(169\.254\.|127\.|0\.0\.0\.0)' } |
+            ForEach-Object { $_.IPAddress -replace '\.\d+$', '' } |
+            Select-Object -Unique)
+        return @($pres)
+    }
     $found = @()
     try {
         $found = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
@@ -373,6 +496,10 @@ function New-DeviceRecord {
         Onvif     = @{ Level = 0; Manufacturer = ''; Model = ''; Firmware = ''; Serial = ''; Note = ''; Url = '' }
         Evidence  = [System.Collections.Generic.List[string]]::new()
         CredFindings = [System.Collections.Generic.List[string]]::new()   # Phase 7 弱口令验证结果(需 -Authorized)
+        Mac       = ''
+        MacVendor = ''
+        ArpOnly   = $false
+        BeaconFrames = [System.Collections.Generic.List[string]]::new()
         Score     = 0
         Verdict   = ''
         Guess     = ''
@@ -440,6 +567,27 @@ function Update-DeviceScore {
     elseif ($o.Level -eq 2)  { $score += 28; $ev.Add(('ONVIF 需鉴权({0})' -f $o.Note)) }
     elseif ($o.Level -eq 1)  { $score += 12; $ev.Add('ONVIF SOAP 端点存在') }
 
+    # --- 迭代4-N: ARP / 被动信标(半死设备证据) ---
+    if ($Rec.Mac) {
+        $score += 2
+        $ev.Add(('ARP 应答(网卡层活, MAC {0})' -f $Rec.Mac))
+        if ($Rec.MacVendor) { $ev.Add(('MAC OUI: {0}' -f $Rec.MacVendor)) }
+    }
+    if ($Rec.ArpOnly) {
+        $score += 8
+        $ev.Add('ARP-only: ICMP+指纹端口均无响应但网卡应答 ARP → 半死①候选(IP 层死/网卡活, 或深度过滤)')
+    }
+    $bCount = @($Rec.BeaconFrames).Count
+    if ($bCount -gt 0) {
+        $bSilent = ((@($Rec.OpenPorts).Count -eq 0) -and ($null -eq $Rec.Ttl -or $Rec.Ttl -le 0))
+        if ($bSilent) {
+            $score += 10
+            $ev.Add(('被动信标 {0} 帧, 无主动探测应答 → 半死②候选(只发不收)' -f $bCount))
+        } else {
+            $score += 2
+            $ev.Add(('被动信标 {0} 帧(设备可主动应答, 信标为旁证)' -f $bCount))
+        }
+    }
     $Rec.Score = [Math]::Min(100, [int]$score)
     if     ($Rec.Score -ge 75) { $Rec.Verdict = 'HIGH-3 极高' }
     elseif ($Rec.Score -ge 50) { $Rec.Verdict = 'HIGH-2 高' }
@@ -448,7 +596,7 @@ function Update-DeviceScore {
     else                       { $Rec.Verdict = 'NONE' }
 
     # --- 厂商猜测 ---
-    $gText = ('{0} {1} {2} {3} {4}' -f $Rec.RtspServer, $Rec.WsHw, $o.Manufacturer, $o.Model,
+    $gText = ('{0} {1} {2} {3} {4} {5}' -f $Rec.RtspServer, $Rec.WsHw, $o.Manufacturer, $o.Model, $Rec.MacVendor,
         ((@($Rec.Http.Values) | ForEach-Object { '{0} {1}' -f $_.Server, $_.Title }) -join ' '))
     $guess = @()
     foreach ($vp in $script:VendorNamePatterns) { if ($gText -match $vp.P) { $guess += $vp.N } }
@@ -465,6 +613,13 @@ $script:HttpClient = [LanScan.Http]::CreateClient([Math]::Max($TcpTimeoutMs, 300
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 
 # ---- Phase 0: 目标展开 ----
+# ---- 迭代4-O: 默认网段自动发现(未传 -Networks 时取本机直连网段) ----
+if (@($Networks).Count -eq 0) {
+    $Networks = @(Get-LocalScanIps -All)
+    if (@($Networks).Count -eq 0) { throw '未指定 -Networks 且本机无可用 IPv4 直连网段(离线?)' }
+    Write-Host ('[自动] 未指定 -Networks, 采用本机直连网段: {0}' -f ($Networks -join ', ')) -ForegroundColor Cyan
+}
+
 $prefixes = @($Networks | ForEach-Object { Get-NormalizedPrefix $_ })
 $ipList = [System.Collections.Generic.List[string]]::new()
 foreach ($pre in $prefixes) {
@@ -476,6 +631,10 @@ Write-Host ''
 Write-Host 'LanCamScan - 内网监控摄像头发现器' -ForegroundColor Cyan
 Write-Host ('目标网段: {0}    IP 范围: {1}-{2}    共 {3} 个 IP' -f ($prefixes -join ', '), $StartIp, $EndIp, $ipArray.Length)
 Write-Host ('TCP 指纹端口 {0} 个 → 总连接数 {1}    并发: ICMP {2} / TCP {3} / 应用层 {4}' -f $Ports.Count, ($ipArray.Length * $Ports.Count), $PingConcurrency, $TcpConcurrency, $HttpConcurrency)
+
+# ---- 迭代4-N: 被动信标监听启动(UDP 3001, 与全部阶段并行, 半死②通道; 端口冲突自动降级) ----
+$beaconJob = Start-CamBeaconListener -Port 3001 -WindowSec 1200
+if ($beaconJob) { Write-Host '被动信标监听: UDP 3001 后台进行中(收尾时收割)' -ForegroundColor DarkGray }
 Write-Host ('=' * 78)
 
 Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Status 'Phase 1/6: ICMP 扫描' -PercentComplete 8
@@ -493,6 +652,9 @@ $pingAlive = @($pingTask.Result)
 $sw.Stop()
 Write-Progress -Id 1 -Activity 'Phase 1/6: ICMP ping 扫描' -Completed
 Write-Host ('[1/6] ICMP 扫描: 存活 {0} / {1}    ({2:F1}s)' -f $pingAlive.Count, $ipArray.Length, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkCyan
+
+# ---- 迭代4-N: ARP 早快照(Phase 1 全网段 ping 刚触发 ARP 解析, 趁新鲜先拍; 半死设备条目在 Windows 上过期较快) ----
+$arpEarly = Get-DeviceArpTable
 Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Status 'Phase 2/6: TCP 端口扫描' -PercentComplete 25
 
 # ---- Phase 2: TCP 全量端口扫描(C# 引擎, 覆盖禁 ping 设备) ----
@@ -810,6 +972,24 @@ if ($wsJob) {
     Write-Host ('[WS ] WS-Discovery: {0} 个应答' -f $wsResults.Count) -ForegroundColor DarkCyan
 }
 
+# ---- 迭代4-N: ARP 差集收割(半死①) + 被动信标收割(半死②) ----
+# ARP 双读合并: 早快照(新鲜)+晚快照(此时); 只取目标网段内条目(跨网段条目 MAC 是网关的, 不可信)
+$arpLate = Get-DeviceArpTable
+$arpMap = @{}
+foreach ($k in @($arpEarly.Keys)) { $arpMap[$k] = $arpEarly[$k] }
+foreach ($k in @($arpLate.Keys)) { if (-not $arpMap.ContainsKey($k)) { $arpMap[$k] = $arpLate[$k] } }
+$ipSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$ipArray)
+$arpTarget = @{}
+foreach ($k in @($arpMap.Keys)) { if ($ipSet.Contains($k)) { $arpTarget[$k] = $arpMap[$k] } }
+
+$beaconFrames = @()
+if ($beaconJob) {
+    $beaconFrames = @($beaconJob | Receive-Job -ErrorAction SilentlyContinue)
+    Remove-Job $beaconJob -Force -ErrorAction SilentlyContinue
+}
+Write-Host ('[ARP] ARP 表: 目标网段内 {0} 条    (半死①: 在表但 ICMP+指纹端口均无响应)' -f $arpTarget.Count) -ForegroundColor DarkCyan
+Write-Host ('[BCN] 被动信标: {0} 帧    (半死②: 只发广播不回单播, 常规扫描器盲区)' -f $beaconFrames.Count) -ForegroundColor DarkCyan
+
 # ---- 汇总: 构建设备记录 ----
 $recMap = @{}
 foreach ($p in $pingAlive) {
@@ -842,6 +1022,7 @@ foreach ($w in $wsResults) {
     $ipsToMark = @($w.RemoteIp)
     foreach ($m in [regex]::Matches($w.XAddrs, '(\d{1,3}(?:\.\d{1,3}){3})')) { $ipsToMark += $m.Value }
     foreach ($ip in ($ipsToMark | Select-Object -Unique)) {
+        if (-not $ipSet.Contains($ip)) { continue }   # 迭代4-O: WS 多播可跨网段送达, 非目标网段应答不进表(LIVE8 实证: 目标 .1 时 .2 三台曾入表)
         if (-not $recMap.ContainsKey($ip)) { $recMap[$ip] = New-DeviceRecord $ip }
         $rec = $recMap[$ip]
         if (-not $rec.WsXAddrs) {
@@ -850,6 +1031,19 @@ foreach ($w in $wsResults) {
             $rec.WsHw = $w.Hardware
         }
     }
+}
+
+# ---- 迭代4-N: ARP/信标结果贴附到设备记录 ----
+foreach ($e in $arpTarget.GetEnumerator()) {
+    $ip = $e.Key
+    if (-not $recMap.ContainsKey($ip)) { $recMap[$ip] = New-DeviceRecord $ip; $recMap[$ip].ArpOnly = $true }
+    $recMap[$ip].Mac = $e.Value
+    $recMap[$ip].MacVendor = "$(Resolve-MacVendor $e.Value)"
+}
+foreach ($f in $beaconFrames) {
+    if (-not $ipSet.Contains($f.Src)) { continue }   # 迭代4-O: 信标源非目标网段不进表(与 WS 同语义)
+    if (-not $recMap.ContainsKey($f.Src)) { $recMap[$f.Src] = New-DeviceRecord $f.Src }
+    $recMap[$f.Src].BeaconFrames.Add(('{0} {1}:{2}→:{3} Len{4} [{5}] {6}' -f $f.Time, $f.Src, $f.SrcPort, $f.DstPort, $f.Len, $f.Kind, $f.Sample))
 }
 
 # ---- 评分 ----
@@ -1300,14 +1494,31 @@ $results = foreach ($ip in @($recMap.Keys)) {
 
 $sorted = @($results | Sort-Object -Property @{Expression = 'Score'; Descending = $true }, @{Expression = { [version]$_.Ip } })
 
+# ---- 迭代4-N: MAC/半死 展示字段贴附(Add-Member, 不侵入 $results 构造) ----
+foreach ($item in @($sorted)) {
+    $r = $recMap[$item.Ip]
+    $tag = @()
+    if ($r.ArpOnly) { $tag += '①ARP' }
+    if (@($r.BeaconFrames).Count -gt 0 -and @($r.OpenPorts).Count -eq 0) { $tag += '②信标' }
+    $null = Add-Member -InputObject $item -NotePropertyName Mac -NotePropertyValue $r.Mac -Force
+    $null = Add-Member -InputObject $item -NotePropertyName MacVendor -NotePropertyValue $r.MacVendor -Force
+    $null = Add-Member -InputObject $item -NotePropertyName ArpOnly -NotePropertyValue ([bool]$r.ArpOnly) -Force
+    $null = Add-Member -InputObject $item -NotePropertyName HalfDead -NotePropertyValue ($tag.Count -gt 0) -Force
+    $null = Add-Member -InputObject $item -NotePropertyName HalfDeadTag -NotePropertyValue ($tag -join '') -Force
+    $null = Add-Member -InputObject $item -NotePropertyName BeaconList -NotePropertyValue @($r.BeaconFrames) -Force
+    $null = Add-Member -InputObject $item -NotePropertyName BeaconStr -NotePropertyValue ((@($r.BeaconFrames) | Select-Object -First 3) -join ' | ') -Force
+}
+
 # ---- 控制台输出 ----
 Write-Host ''
 Write-Host ('=' * 78)
 Write-Host '扫描结果总表(按摄像头置信度降序):' -ForegroundColor Cyan
 $view = $sorted | Select-Object @{n = 'IP'; e = { $_.Ip } },
     @{n = 'TTL'; e = { $_.Ttl } },
+    @{n = 'MAC'; e = { $_.Mac } },
     @{n = 'Score'; e = { $_.Score } },
     @{n = '判定'; e = { $_.Verdict } },
+    @{n = '半死'; e = { $_.HalfDeadTag } },
     @{n = '厂商猜测'; e = { $_.Guess } },
     @{n = '端口'; e = { ($_.PortsStr -replace '\([^)]*\)', '') } }
 Write-Host ($view | Format-Table -AutoSize | Out-String -Width 220)   # 包裹调用: Write-Host 不接受管道输入, 管道喂它会抛绑定错误
@@ -1327,6 +1538,7 @@ if ($detailTargets.Count -gt 0) {
         if ($d.RtspServer) { Write-Host ('    RTSP   : {0}' -f $d.RtspServer) }
         if ($d.OnvifInfo)  { Write-Host ('    ONVIF  : {0}' -f $d.OnvifInfo) }
         if ($d.WsInfo)     { Write-Host ('    WS-Disc: {0}' -f $d.WsInfo) }
+        if ($d.Mac)        { Write-Host ('    MAC    : {0}    {1}' -f $d.Mac, $d.MacVendor) }
         foreach ($cf in @($d.CredFindingsList)) { Write-Host ('    弱口令  : {0}' -f $cf) -ForegroundColor Red }
         foreach ($e in $d.EvidenceList) { Write-Host ('    - {0}' -f $e) -ForegroundColor DarkGray }
     }
@@ -1343,6 +1555,19 @@ if ($credDevices.Count -gt 0) {
     }
 }
 
+# ---- 半死设备详情(迭代4: ARP-only/信标通道, 不受 Score 门槛) ----
+$halfDeadDevices = @($sorted | Where-Object { $_.HalfDead })
+if ($halfDeadDevices.Count -gt 0) {
+    Write-Host ('=' * 78)
+    Write-Host '半死设备(网卡/信标活着但 IP 层不应答 —— 常规扫描器盲区):' -ForegroundColor Magenta
+    foreach ($hd in $halfDeadDevices) {
+        Write-Host ''
+        Write-Host ('■ {0}    [{1}]    Score {2}    MAC {3} {4}' -f $hd.Ip, $hd.HalfDeadTag, $hd.Score, $hd.Mac, $hd.MacVendor) -ForegroundColor Magenta
+        foreach ($b in @($hd.BeaconList)) { Write-Host ('    信标: {0}' -f $b) -ForegroundColor DarkCyan }
+        foreach ($e in @($hd.EvidenceList)) { Write-Host ('    - {0}' -f $e) -ForegroundColor DarkGray }
+    }
+}
+
 # ---- 文件导出 ----
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $dir = if ($OutDir) { $OutDir } else { Join-Path $PSScriptRoot 'lan_cam_scan' }
@@ -1350,17 +1575,18 @@ $null = New-Item -ItemType Directory -Path $dir -Force
 $csvPath = Join-Path $dir ("lancamscan_{0}.csv" -f $stamp)
 $jsonPath = Join-Path $dir ("lancamscan_{0}.json" -f $stamp)
 $export = $sorted | Select-Object Ip, Ttl, Dns, Score, Verdict, Guess, PortsStr, HttpInfo, HttpServer, HttpTitle,
-    RtspServer, OnvifInfo, OnvifManufacturer, OnvifModel, OnvifFirmware, OnvifNote, WsTypes, WsXAddrs, Evidence, CredFindings
+    RtspServer, OnvifInfo, OnvifManufacturer, OnvifModel, OnvifFirmware, OnvifNote, WsTypes, WsXAddrs, Evidence, CredFindings, Mac, MacVendor, ArpOnly, HalfDead, HalfDeadTag, BeaconStr
 $export | Export-Csv -Path $csvPath -Encoding utf8BOM
 $sorted | ConvertTo-Json -Depth 4 | Set-Content -Path $jsonPath -Encoding utf8
 
 # ---- 收尾统计 ----
 $highCount = @($sorted | Where-Object { $_.Score -ge 50 }).Count
+$halfDeadCount = @($sorted | Where-Object { $_.HalfDead }).Count
 $swTotal.Stop()
 Write-Host ''
 Write-Host ('=' * 78)
 $credSummary = if ($CheckWeakCreds) { (' / 弱口令命中 {0}' -f $credHits) } else { '' }
-Write-Host ('完成: 扫描 {0} IP → ICMP 存活 {1} / 有开放端口 {2} / 高置信摄像头 {3}{4}    总耗时 {5:F1}s' -f $ipArray.Length, $pingAlive.Count, $deviceIps.Count, $highCount, $credSummary, $swTotal.Elapsed.TotalSeconds)
+Write-Host ('完成: 扫描 {0} IP → ICMP 存活 {1} / 有开放端口 {2} / 高置信摄像头 {3}{4} / 半死设备 {5}    总耗时 {6:F1}s' -f $ipArray.Length, $pingAlive.Count, $deviceIps.Count, $highCount, $credSummary, $halfDeadCount, $swTotal.Elapsed.TotalSeconds)
 Write-Host ('CSV : {0}' -f $csvPath) -ForegroundColor Green
 Write-Host ('JSON: {0}' -f $jsonPath) -ForegroundColor Green
 Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Completed

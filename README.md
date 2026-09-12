@@ -83,6 +83,14 @@ Verdict 四档判定，详见脚本内 Update-DeviceScore。评分是启发式�
 - 控制台: 结果总表(按置信度降序) + 每设备详情块 + 弱口令发现汇总(红字高危段)
 - 文件: 脚本同目录 `lan_cam_scan\` 下 CSV + JSON(时间戳命名)，CSV 含 CredFindings 列
 
+## 半死设备与被动发现(迭代4)
+
+- **半死① ARP-only**: 在 ARP 表内但 ICMP/指纹端口均无响应 → 网卡层活、IP 层死(或深度过滤), 标记 ①ARP。
+- **半死② 被动信标**: UDP 3001 后台监听(天视通系每 3s 广播 XML_TOPSEE), 只发不收设备现形, 标记 ②信标; 端口被占自动降级不影响扫描。
+- **MAC / OUI**: 目标网段内 ARP 条目自动贴 MAC 与厂商(Topsee 实证 + 海康/大华等参考库); 总表新增 MAC/半死 列, CSV 新增 Mac/MacVendor/ArpOnly/HalfDead/HalfDeadTag/BeaconStr 六列。
+- **默认网段自动发现**: 不传 -Networks 时自动采用本机直连 IPv4 网段(排除 169.254/127)。
+- **跨网段过滤**: WS 应答与信标源不在目标网段内不进表; ARP 仅采信目标网段内条目(跨网段条目 MAC 是网关的)。
+
 ## 注意事项
 - **仅对自有/已授权网络使用**；高危操作需 `-Authorized` 显式声明
 - Windows 防火墙可能拦截 UDP 多播入站 → WS-Discovery 收不到应答(其余功能不受影响)，首次运行弹防火墙提示请允许

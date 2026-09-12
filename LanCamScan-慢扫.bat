@@ -29,7 +29,7 @@ echo   + 四通道弱口令字典验证（RTSP/Web/ONVIF/WS-UsernameToken）
 echo ============================================
 echo.
 set "NETS="
-set /p NETS=输入目标网段（如 192.168.2）, 直接回车=默认三网段 192.168.1/2/3: 
+set /p NETS=输入目标网段（如 192.168.2）, 直接回车=默认三网段 自动发现本机网段: 
 
 if not "%NETS%"=="" (
     echo %NETS%|findstr /r "^[0-9][0-9.]*[0-9]$" >nul
