@@ -19,7 +19,9 @@
 .EXAMPLE
     ./LanCamScan.ps1                                      # 不传 -Networks: 自动扫本机直连网段
     ./LanCamScan.ps1 -Networks '192.168.0'                # 只扫一个网段
-    ./LanCamScan.ps1 -Networks '192.168.1.0/24'           # CIDR 写法(仅支持 /24)
+    ./LanCamScan.ps1 -Networks '192.168.1,192.168.2'      # 多个网段(逗号分隔, 分号/空白也可)
+    ./LanCamScan.ps1 -Networks '192.168.0-10'             # 范围写法: 三段中任一段可写 小-大
+    ./LanCamScan.ps1 -Networks '192.168.0.0/22'           # CIDR 写法(前缀长度 ≤ 24, 展开成多个 /24)
     ./LanCamScan.ps1 -TargetMac 00-AE-9B-0F-06-70         # 按 MAC 找 IP: 只深查命中的设备(未命中 exit 2)
     ./LanCamScan.ps1 -ArpEngine Ncap                     # 强制原始帧 ARP 引擎(需 Npcap); SendArp = 强制系统 API
     ./LanCamScan.ps1 -DeepScan -Authorized                # [高危·需授权] 对高置信设备补扫全部 65535 TCP 端口
@@ -31,14 +33,17 @@
     - UDP 端口(1900/161 等)不在 TCP 扫描范围; ONVIF 的 UDP 发现职能已由 WS-Discovery 覆盖
     - 评分是"证据加权启发式", 非精确判定, 最终以人工核验为准
     - ARP 引擎(迭代5): 装有 Npcap 用原始帧(快且可靠); 否则退回系统 SendARP(对跨网段目标可能漏报, 运行时会提示)
+    - 目标数量上限(迭代6): 网段 × IP 总数超过 -MaxTargets(默认 65536)直接报错退出, 防范围写法手滑
     - -TargetMac 未命中时 exit 2(与"扫描异常"的 exit 1 区分), 自发 ARP 旁证会一并打印
 #>
 [CmdletBinding()]
 param(
-    # 扫描网段, 支持三种写法: '192.168.1' / '192.168.1.0/24' / '192.168.1/24' (仅 /24)
+    # 扫描网段写法(迭代6): 每条可为 '192.168.1' / 完整 IP / 范围 '192.168.0-10'(任一段可写 小-大) / CIDR '192.168.0.0/22'(前缀长度 ≤ 24);
+    #   多条写法可用 逗号/分号/空白 分隔(跨条目与展开结果自动去重)
     [string[]]$Networks = @(),                 # 迭代4-O: 空 = 自动发现本机直连网段(见 Phase 0)
     [int]$StartIp = 1,                 # 每网段起始 IP
     [int]$EndIp = 254,                 # 每网段结束 IP
+    [int]$MaxTargets = 65536,          # 迭代6: 目标 IP 数量上限(网段数 × 每网段 IP 数); 展开结果超过它直接报错, 防手滑撑爆内存与时间
     # TCP 指纹端口(以摄像头/监控强特征端口为主, 可自由增删)
     [int[]]$Ports = @(21, 22, 23, 80, 443, 554, 555, 5000, 5001, 5555, 37215, 37777, 37778, 34567, 34578, 8000, 8080, 8081, 8443, 8899),
     [int]$PingTimeoutMs = 800,         # ICMP 超时
@@ -761,33 +766,82 @@ function Start-CamBeaconListener {
     }
 }
 
-function Get-NormalizedPrefix {
-    param([string]$Net)
-    $n = $Net.Trim().TrimEnd('/')
-    if ($n -match '^(\d{1,3}\.\d{1,3}\.\d{1,3})(\.\d+)?/24$') { return $Matches[1] }
-    if ($n -match '^(\d{1,3}\.\d{1,3}\.\d{1,3})$')            { return $Matches[1] }
-    if ($n -match '^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d+$')       { return $Matches[1] }
-    throw "无法解析网段: '$Net' (支持 '192.168.1' / '192.168.1.0/24' / '192.168.1/24')"
+# ---- 迭代6: 按原顺序去重的小工具(通用, 主流程与下方网段解析共用) ----
+# 不用 Select-Object -Unique: 实测(2026-12-20)它对 16384 个字符串去重要 7.0s, 32768 个要 25.9s, 规模翻倍耗时涨到约 3.7 倍, 即平方量级;
+# 65536 个前缀(如 10.0.0.0/8)因此卡了约 105s 才走到上限报错. 同一批 65536 个字符串用哈希集合去重约 0.1s.
+# 比较器: 不区分大小写的序数比较(网段写法只含数字和点分符号, 大小写在这里没有实际影响).
+function Get-UniqueInOrder {
+    param([object[]]$Items)
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $Items) { if ($seen.Add("$item")) { $item } }   # Add 返回 False = 已存在 = 跳过, 保留首次出现的顺序
+}
+
+# ---- 迭代6: 网段写法解析(取代迭代4的 Get-NormalizedPrefix: 它只认单网段与 /24 的三种固定写法, 且不校验八位组大小) ----
+# 解析一段八位组: 单值 "5" 或范围 "0-10" → 该段全部取值(int 数组). 非法写法抛错并指出原始写法与出错的那一段
+#   return 前的一层逗号不能省: 否则结果会被管道摊平, 调用方拿不到"每段一个集合"的结构
+function Resolve-OctetSet {
+    param([string]$Part, [string]$Spec)
+    if ($Part -match '^(\d{1,3})$') {
+        $v = [int]$Matches[1]
+        if ($v -gt 255) { throw "网段写法 '$Spec' 的 '$Part' 超出 0-255" }
+        return ,@($v)
+    }
+    if ($Part -match '^(\d{1,3})-(\d{1,3})$') {
+        $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+        if ($lo -gt 255 -or $hi -gt 255) { throw "网段写法 '$Spec' 的范围 '$Part' 超出 0-255" }
+        if ($lo -gt $hi) { throw "网段写法 '$Spec' 的范围 '$Part' 起点大于终点" }
+        return ,@($lo..$hi)
+    }
+    throw "网段写法 '$Spec' 的 '$Part' 无法解析(支持单个数字或 小-大 范围)"
+}
+
+# 把一条网段写法展开成 /24 前缀列表("a.b.c"), 主流程再按 前缀 × $StartIp-$EndIp 生成 IP. 支持的写法:
+#   192.168.1        单网段                    192.168.1.5     完整 IP → 取前三段
+#   192.168.0-10     范围: 三段中任一段可写 小-大, 多段同时写范围时取笛卡尔积(如 10.0-1.5 → 2 个网段)
+#   192.168.0.0/22   CIDR: 前缀长度须 ≤ 24(本工具以 /24 为最小单位), 大于一个 /24 的块展开成多个 /24; 与范围写法不能混用
+# 单条写法展开出的前缀数 > $MaxPrefixes 时直接抛错(先数后展开, 防 0-255.0-255.0-255 这类输入撑爆内存)
+function Expand-NetworkSpec {
+    param([string]$Net, [int]$MaxPrefixes = 65536)
+    $n = $Net.Trim()
+    $body = $n; $len = 24
+    if ($n -match '/(\d{1,2})$') { $len = [int]$Matches[1]; $body = $n.Substring(0, $n.Length - $Matches[0].Length) }   # 带前缀长度后缀: 记下长度, 摘掉后缀
+    $parts = @($body -split '\.')
+    if ($parts.Count -ne 3 -and $parts.Count -ne 4) { throw "网段写法 '$Net' 应为三段或四段点分十进制" }
+    if ($len -gt 24) { throw "网段写法 '$Net' 的前缀长度 /$len 不被支持: 本工具以 /24 为最小单位, 须在 0-24 之间" }
+    $sets = @(foreach ($p in $parts) { Resolve-OctetSet $p $Net })   # 每段一个集合(单值集合或范围集合)
+    if ($len -lt 24) {
+        if (@($sets | Where-Object { $_.Count -ne 1 }).Count -gt 0) { throw "网段写法 '$Net' 带前缀长度时各段只能是单个数字, 不能写范围" }
+        $block = [int]1 -shl (24 - $len)   # 这块地址覆盖的 /24 数量
+        if ($block -gt $MaxPrefixes) { throw "网段写法 '$Net' 展开出的网段数 $block 超过上限 $MaxPrefixes, 请缩小范围" }
+        $n24 = (((([int]$sets[0][0] -shl 8) -bor [int]$sets[1][0]) -shl 8) -bor [int]$sets[2][0]) -band (-bnot ($block - 1))   # 地址高 24 位按块对齐 = 首个 /24
+        return @(for ($k = 0; $k -lt $block; $k++) { $x = $n24 + $k; '{0}.{1}.{2}' -f (($x -shr 16) -band 255), (($x -shr 8) -band 255), ($x -band 255) })
+    }
+    if ($parts.Count -eq 4 -and $sets[3].Count -ne 1) { throw "网段写法 '$Net' 的第四段 '$($parts[3])' 应为单个数字" }
+    $count = $sets[0].Count * $sets[1].Count * $sets[2].Count
+    if ($count -gt $MaxPrefixes) { throw "网段写法 '$Net' 展开出的网段数 $count 超过上限 $MaxPrefixes, 请缩小范围" }
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in $sets[0]) { foreach ($b in $sets[1]) { foreach ($c in $sets[2]) { $out.Add("$a.$b.$c") } } }
+    return $out
 }
 
 # 获取本机落在扫描网段内的 IPv4 地址(用于 WS-Discovery 绑定发送接口)
 function Get-LocalScanIps {
     param([string[]]$Prefixes, [switch]$All)
+    # 迭代6: 数据源从 Get-NetIPAddress(CIM 封装, 首次调用约 1 秒, 见 Select-ArpInterface 注释)换成 .NET 网卡枚举 + Get-NicIPv4,
+    #   与 SendARP 分支里的 $localPrefixes 同源; 口径 = 状态为 Up 的网卡上的 IPv4 单播地址(169.254/127 由 Get-NicIPv4 排除, 0.0.0.0 在此排除)
+    $ips = @()
+    try {
+        $ips = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { "$($_.OperationalStatus)" -eq 'Up' } |
+            ForEach-Object { Get-NicIPv4 $_ } |
+            Where-Object { $_ -ne '0.0.0.0' } |
+            Select-Object -Unique)
+    } catch { }
     if ($All) {
         # 迭代4-O: -All 返回本机全部直连 IPv4 网段前缀(如 192.168.2), 供默认网段自动发现
-        $pres = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -notmatch '^(169\.254\.|127\.|0\.0\.0\.0)' } |
-            ForEach-Object { $_.IPAddress -replace '\.\d+$', '' } |
-            Select-Object -Unique)
-        return @($pres)
+        return @($ips | ForEach-Object { $_ -replace '\.\d+$', '' } | Select-Object -Unique)
     }
-    $found = @()
-    try {
-        $found = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $ip = $_.IPAddress; @($Prefixes | Where-Object { $ip.StartsWith($_ + '.') }).Count -gt 0 } |   # 加 '.' 防止 192.168.1 误匹配 192.168.10.x
-            Select-Object -ExpandProperty IPAddress -Unique)
-    } catch { }
-    return @($found)
+    return @($ips | Where-Object { $ip = $_; @($Prefixes | Where-Object { $ip.StartsWith($_ + '.') }).Count -gt 0 })   # 加 '.' 防止 192.168.1 误匹配 192.168.10.x
 }
 
 # 设备记录骨架(中间态 hashtable, 评分后转为输出对象)
@@ -930,7 +984,18 @@ if (@($Networks).Count -eq 0) {
     Write-Host ('[自动] 未指定 -Networks, 采用本机直连网段: {0}' -f ($Networks -join ', ')) -ForegroundColor Cyan
 }
 
-$prefixes = @($Networks | ForEach-Object { Get-NormalizedPrefix $_ })
+# ---- 迭代6: -Networks 入口归一 + 目标数量上限 ----
+#   每个元素先按 逗号/分号/空白 拆分(兼容 bat 与 -File 整串传入的 "192.168.1,192.168.2"), 再逐条交给 Expand-NetworkSpec
+#   展开成 /24 前缀(支持范围写法 192.168.0-10 与 CIDR 192.168.0.0/22), 跨条目去重
+$netSpecs = @(Get-UniqueInOrder @($Networks | ForEach-Object { "$_".Trim() -split '[,;\s]+' } | Where-Object { $_ }))   # 迭代6: 拆分 + 按原顺序去重
+if ($netSpecs.Count -eq 0) { throw '-Networks 只含空白或分隔符, 没有可用的网段写法' }
+$prefixes = @(Get-UniqueInOrder @($netSpecs | ForEach-Object { Expand-NetworkSpec -Net $_ -MaxPrefixes $MaxTargets }))   # 迭代6: 去重不用 Select-Object -Unique(平方级), 见 Get-UniqueInOrder 注释
+$ipsPerNet = [long]$EndIp - $StartIp + 1
+$totalTargets = [long]$prefixes.Count * $ipsPerNet
+if ($totalTargets -gt [long]$MaxTargets) {
+    # 迭代6: 先数后建 IP 列表, 范围写法手滑(如 0-255.0-255.0-255)时不会撑爆内存
+    throw ('目标数量 {0} 超过上限 -MaxTargets {1} ({2} 个网段 × {3} 个 IP/网段). 请缩小范围, 或调大 -MaxTargets' -f $totalTargets, $MaxTargets, $prefixes.Count, $ipsPerNet)
+}
 $ipList = [System.Collections.Generic.List[string]]::new()
 foreach ($pre in $prefixes) {
     for ($i = $StartIp; $i -le $EndIp; $i++) { $ipList.Add("$pre.$i") }
@@ -939,7 +1004,13 @@ $ipArray = [string[]]$ipList
 
 Write-Host ''
 Write-Host 'LanCamScan - 内网监控摄像头发现器' -ForegroundColor Cyan
-Write-Host ('目标网段: {0}    IP 范围: {1}-{2}    共 {3} 个 IP' -f ($prefixes -join ', '), $StartIp, $EndIp, $ipArray.Length)
+# 迭代6: 前缀超过 6 个时摘要显示(原始写法 → 展开数量 + 首尾各 3 个), 避免大范围输入刷屏
+if ($prefixes.Count -gt 6) {
+    $prefixText = '{0} → 展开 {1} 个网段: {2} ... {3}' -f ($netSpecs -join ', '), $prefixes.Count, (@($prefixes[0..2]) -join ', '), (@($prefixes[-3..-1]) -join ', ')
+} else {
+    $prefixText = $prefixes -join ', '
+}
+Write-Host ('目标网段: {0}    IP 范围: {1}-{2}    共 {3} 个 IP' -f $prefixText, $StartIp, $EndIp, $ipArray.Length)
 Write-Host ('TCP 指纹端口 {0} 个 → 总连接数 {1}    并发: ICMP {2} / TCP {3} / 应用层 {4}' -f $Ports.Count, ($ipArray.Length * $Ports.Count), $PingConcurrency, $TcpConcurrency, $HttpConcurrency)
 
 # ---- 迭代4-N: 被动信标监听启动(UDP 3001, 与全部阶段并行, 半死②通道; 端口冲突自动降级) ----
@@ -967,7 +1038,9 @@ if (-not $SkipArpSweep -and $ArpEngine -ne 'Off') {
         # SendARP 对跨网段目标的应答接收未经验证(2026-12 实测: 请求发得出, 收不收没有真机能验证), 明说防误读
         $localPrefixes = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { "$($_.OperationalStatus)" -eq 'Up' } | ForEach-Object { Get-NicIPv4 $_ } | ForEach-Object { ($_ -split '\.')[0..2] -join '.' })   # 本机直连网段前缀(.NET 枚举, 不走 CIM)
         $offSubnet = @($prefixes | Where-Object { $_ -notin $localPrefixes })
-        if ($offSubnet.Count -gt 0) { Write-Host ('[ARP] 注意: 目标 {0} 不在本机直连网段, SendARP 引擎对此类目标可能漏报(安装 Npcap 可改用原始帧引擎)' -f ($offSubnet -join ', ')) -ForegroundColor Yellow }
+        # 迭代6: 跨网段前缀超过 6 个时只列首尾各 3 个, 避免大范围输入刷屏
+        $offText = if ($offSubnet.Count -gt 6) { '{0} ... {1}' -f (@($offSubnet[0..2]) -join ', '), (@($offSubnet[-3..-1]) -join ', ') } else { $offSubnet -join ', ' }
+        if ($offSubnet.Count -gt 0) { Write-Host ('[ARP] 注意: {0} 个目标网段({1})不在本机直连网段, SendARP 引擎对此类目标可能漏报(安装 Npcap 可改用原始帧引擎)' -f $offSubnet.Count, $offText) -ForegroundColor Yellow }
     }
     $sw.Stop()
     Write-Host ('[ARP] 主动扫描: {0} 引擎, 网卡 {1}({2}) → {3} / {4} 个 IP 应答    ({5:F1}s)' -f $arpRes.Engine, $arpNic.Name, $arpNic.Ip, $arpProbe.Count, $ipArray.Length, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkCyan

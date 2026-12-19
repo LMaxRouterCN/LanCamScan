@@ -57,12 +57,26 @@ pwsh -File .\LanCamScan.ps1 -CheckWeakCreds -Authorized -Networks 192.168.2
 | 自动发现本机直连网段(不传 -Networks) | `.\LanCamScan.ps1` |
 | 指定网段 | `.\LanCamScan.ps1 -Networks '192.168.1'` |
 | CIDR 写法(仅 /24) | `.\LanCamScan.ps1 -Networks '192.168.1.0/24'` |
+| 多个网段(逗号分隔) | `.\LanCamScan.ps1 -Networks '192.168.1,192.168.2'` |
+| 连续范围 | `.\LanCamScan.ps1 -Networks '192.168.0-10'` |
+| 大段 CIDR(/23 到 /8, 按块展开) | `.\LanCamScan.ps1 -Networks '192.168.0.0/22'` |
+| 多段八位组范围(笛卡尔积) | `.\LanCamScan.ps1 -Networks '10.0-1.5'` |
 | 深扫全 65535 端口(需授权) | `.\LanCamScan.ps1 -DeepScan -Authorized` |
 | 弱口令验证(需授权) | `.\LanCamScan.ps1 -CheckWeakCreds -Authorized` |
 | 自定义端口集 | `.\LanCamScan.ps1 -Ports 80,554,8000` |
 | 跳过某探测通道 | `.\LanCamScan.ps1 -SkipOnvifSoap -SkipDns` |
 | 按 MAC 找设备 IP | `.\LanCamScan.ps1 -Networks 192.168.2 -TargetMac 00-AE-9B` |
 | 关闭主动 ARP / 指定发包网卡 | `.\LanCamScan.ps1 -SkipArpSweep` / `-ArpInterface 以太网` |
+
+## 目标网段的写法(迭代6)
+- `-Networks` 可以传多个, 每个元素内部还能用逗号/分号/空白再拆分; 重复的自动去重, 保留书写顺序。
+- 单网段: `192.168.2`(前缀)或 `192.168.2.87`(第四段被忽略), 都等价于 `192.168.2.0/24`。
+- 范围: 前三段中任意几段可写 `小-大`, 如 `192.168.0-10`(11 个 /24 网段)、`10.0-1.5`(2×2=4 个 /24 网段, 笛卡尔积)。
+- CIDR: `/LEN` 且 LEN 在 0-23 之间时按块展开成多个 /24 网段, 主机位向下对齐到块起点(`192.168.1.0/23` → 192.168.0 与 192.168.1); 带 CIDR 时各段只能写单个数字。
+- 不支持 /25 及更长前缀(本工具以 /24 为最小单位); 范围必须起点不大于终点且在 0-255 内; 违反时中文报错并退出码 1。
+- `-MaxTargets`(默认 65536): 全部展开后的 IP 总数上限(网段数 × 每网段 IP 数), 超出在建 IP 列表前就报错并提示缩小范围或调大上限; 单条写法展开出的网段数也受它限制。
+- 目标含非本机直连的网段时, 网卡层探测(主动 ARP)可能漏报, 见下方"跨网段提示"; 展开超过 6 个网段时开头会显示一次展开摘要。
+- 快扫/慢扫 bat 的网段输入框同样接受逗号、减号、斜杠这三种写法。
 
 完整参数表见脚本 param 块(行内注释齐全)。
 
@@ -93,7 +107,7 @@ Verdict 四档判定，详见脚本内 Update-DeviceScore。评分是启发式�
 - **半死① ARP-only**: 在 ARP 表内但 ICMP/指纹端口均无响应 → 网卡层活、IP 层死(或深度过滤), 标记 ①ARP。
 - **半死② 被动信标**: UDP 3001 后台监听(天视通系每 3s 广播 XML_TOPSEE), 只发不收设备现形, 标记 ②信标; 端口被占自动降级不影响扫描。
 - **MAC / OUI**: 目标网段内 ARP 条目自动贴 MAC 与厂商(Topsee 实证 + 海康/大华等参考库); 总表新增 MAC/半死 列, CSV 新增 Mac/MacVendor/ArpOnly/HalfDead/HalfDeadTag/BeaconStr 六列。
-- **默认网段自动发现**: 不传 -Networks 时自动采用本机直连 IPv4 网段(排除 169.254/127)。
+- **默认网段自动发现**: 不传 -Networks 时自动采用本机直连 IPv4 网段(状态为 Up 的网卡, 排除 169.254/127/0.0.0.0; 多网卡多网段时全部纳入)。
 - **跨网段过滤**: WS 应答与信标源不在目标网段内不进表; ARP 仅采信目标网段内条目(跨网段条目 MAC 是网关的)。
 
 ## 主动 ARP 扫描(迭代5)与按 MAC 找设备

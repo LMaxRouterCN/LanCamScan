@@ -1,6 +1,6 @@
 # GOAL-PLAN: LanCamScan — 内网监控摄像头发现脚本
 
-> 最后更新: 2026-12-20(迭代5: 主动 ARP 扫描 + 按 MAC 找设备)
+> 最后更新: 2026-12-20(迭代6: 多网段 / 范围 / CIDR 目标 + 去重根因修复)
 
 ## 任务目标
 pwsh 7 单文件脚本, 扫描内网并识别监控摄像头/录像机:
@@ -14,6 +14,7 @@ pwsh 7 单文件脚本, 扫描内网并识别监控摄像头/录像机:
 | 1~3 | 基础扫描 + C# 并发引擎 + 弱口令验证 + 授权门(-Authorized) |
 | 4 | 默认网段自动发现; 被动 ARP 表差集(半死①); UDP 3001 被动信标(半死②); MAC/OUI 贴附 |
 | 5 | 主动 ARP 扫描(Ncap 原始帧优先, 没装则自动降级系统 SendARP); -TargetMac 按 MAC 找设备 IP(退出码 2 = 未命中); 发包网卡改用 .NET 选择; 快扫 bat 增加 MAC 输入 |
+| 6 | -Networks 支持多网段/范围/CIDR(Resolve-OctetSet + Expand-NetworkSpec 取代只认单网段的 Get-NormalizedPrefix); 新增 -MaxTargets 上限(默认 65536), 超出时在建 IP 列表前报错; 展开超过 6 个网段显示摘要; Get-LocalScanIps 改 .NET 网卡枚举(实测 29 毫秒, 旧的 CIM cmdlet 约 675 毫秒); 两个 bat 的网段校验放宽; 修掉 Select-Object -Unique 的平方级去重(65536 个前缀卡约 105 秒 → 0.1 秒) |
 
 ## 环境与依赖
 - Windows + PowerShell 7.x, 纯 .NET 基础类库, 无外部模块
@@ -31,12 +32,12 @@ pwsh 7 单文件脚本, 扫描内网并识别监控摄像头/录像机:
 | 发包网卡选择 | .NET NetworkInterface + 一次不发包的 UDP 路由查询 | 不用 Get-NetAdapter/Get-NetRoute(首次调用各约 1 秒) |
 
 ## 执行阶段
-0 展开目标(不传 -Networks = 自动发现本机直连网段) → 主动 ARP → -TargetMac 收窄目标(未命中 exit 2) →
+0 展开目标(不传 -Networks = 自动发现本机直连网段; -Networks 支持多网段/范围/CIDR, 展开后先过 -MaxTargets 上限再建 IP 列表) → 主动 ARP → -TargetMac 收窄目标(未命中 exit 2) →
 1 ICMP → 2 TCP(全量 IP, 禁 ping 的设备也能被发现) → 启动 WS 后台 → 3 HTTP → 4 RTSP → 5 DNS → 6 ONVIF SOAP →
 收 WS 结果 → ARP 三读合并(早/晚被动快照 + 主动应答, 主动优先) + 信标收割 → 评分汇总输出 → 可选 Phase 7 深扫/弱口令
 
 ## 默认参数
-- 目标: 自动发现网段, 每网段 IP 1-254
+- 目标: 自动发现本机直连网段, 每网段 IP 1-254; 展开后的总 IP 数受 -MaxTargets 限制(默认 65536)
 - TCP 端口(20 个): 21, 22, 23, 80, 443, 554, 555, 5000, 5001, 5555, 37215, 37777, 37778, 34567, 34578, 8000, 8080, 8081, 8443, 8899
 - 主动 ARP: -ArpEngine Auto, -ArpRate 1000 帧/秒, -ArpRetries 2 轮, -ArpSettleMs 1000 毫秒, -ArpConcurrency 128(SendARP 引擎)
 - 评分依据(Update-DeviceScore): WS-Discovery +40(Types 含视频标识 +10, 带 hardware +5); ONVIF 35/28/12 按证据等级; RTSP +10; 端口特征分与厂商关键词分(脚本内查表); TTL<=64 +3; ARP 证据 +2 / 仅 ARP 可见 +8; 档位阈值见脚本
