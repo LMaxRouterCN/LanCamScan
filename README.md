@@ -5,6 +5,7 @@
 ## 运行要求
 - PowerShell 7+ (pwsh)
 - Windows (ICMP 走 .NET Ping / WS-Discovery 走 UDP 多播)
+- Npcap(可选): 主动 ARP 的原始帧引擎依赖它; 未安装时自动降级为系统 SendARP(明显更慢, 见下文「主动 ARP 扫描」一节)
 
 ## 快速开始
 
@@ -19,8 +20,9 @@ pwsh -ExecutionPolicy Bypass -File .\LanCamScan.ps1
 | `-CheckWeakCreds` | 弱口令验证，连续失败可触发账号锁定(海康默认 5 次锁 30 分钟) | 每设备尝试预算封顶 / 命中即停 / 403 视为已锁定立即中止 / 150ms 尝试间隔 |
 
 
-powershell
+```
 pwsh -File .\LanCamScan.ps1 -CheckWeakCreds -Authorized -Networks 192.168.2
+```
 
 ## 弱口令验证(-CheckWeakCreds)四通道
 按端点类型自动选择，命中即停并取证：
@@ -52,17 +54,20 @@ pwsh -File .\LanCamScan.ps1 -CheckWeakCreds -Authorized -Networks 192.168.2
 ## 常用用法
 | 场景 | 命令 |
 |---|---|
-| 默认三网段(192.168.1/2/3) | `.\LanCamScan.ps1` |
+| 自动发现本机直连网段(不传 -Networks) | `.\LanCamScan.ps1` |
 | 指定网段 | `.\LanCamScan.ps1 -Networks '192.168.1'` |
 | CIDR 写法(仅 /24) | `.\LanCamScan.ps1 -Networks '192.168.1.0/24'` |
 | 深扫全 65535 端口(需授权) | `.\LanCamScan.ps1 -DeepScan -Authorized` |
 | 弱口令验证(需授权) | `.\LanCamScan.ps1 -CheckWeakCreds -Authorized` |
 | 自定义端口集 | `.\LanCamScan.ps1 -Ports 80,554,8000` |
 | 跳过某探测通道 | `.\LanCamScan.ps1 -SkipOnvifSoap -SkipDns` |
+| 按 MAC 找设备 IP | `.\LanCamScan.ps1 -Networks 192.168.2 -TargetMac 00-AE-9B` |
+| 关闭主动 ARP / 指定发包网卡 | `.\LanCamScan.ps1 -SkipArpSweep` / `-ArpInterface 以太网` |
 
 完整参数表见脚本 param 块(行内注释齐全)。
 
 ## 工作原理(6 阶段 + 后台 WS + 可选 Phase 7)
+0. **主动 ARP**(第一探针): 对全部目标 IP 发 ARP 请求, 应答与系统 ARP 表合并后用于 MAC 贴附与半死判定(见「主动 ARP 扫描」一节)
 1. **ICMP**: 并发 ping, 取 TTL(<=64 指向嵌入式系统)
 2. **TCP**: 20 个指纹端口并发 connect(对全量 IP — 禁 ping 的设备同样能被发现)
 3. **HTTP**: GET / 取 Server/Title 关键词 — 与 WS-Discovery 后台并行重叠
@@ -91,6 +96,34 @@ Verdict 四档判定，详见脚本内 Update-DeviceScore。评分是启发式�
 - **默认网段自动发现**: 不传 -Networks 时自动采用本机直连 IPv4 网段(排除 169.254/127)。
 - **跨网段过滤**: WS 应答与信标源不在目标网段内不进表; ARP 仅采信目标网段内条目(跨网段条目 MAC 是网关的)。
 
+## 主动 ARP 扫描(迭代5)与按 MAC 找设备
+
+ICMP/TCP 之前先对全部目标 IP 发一轮 ARP 请求(网卡层直探): 跨网段、禁 ping、IP 层半死的设备都可能在网卡层应答。
+应答与系统 ARP 表合并(主动优先)后用于 MAC 贴附与「半死①」判定。
+
+| 引擎 | 说明 | 实测(177 个 IP) |
+|---|---|---|
+| Ncap(首选) | 装了 Npcap 时发原始帧, 速率按时间表补发, 收尾 = 最后一次应答后的静默窗口 | 约 1.7 秒 |
+| SendARP(降级) | 没装 Npcap 或原始帧打不开时自动降级, 用系统 SendARP; 无人应答的目标很拖时间 | 约 31 秒 |
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-SkipArpSweep` | | 关闭主动 ARP |
+| `-ArpEngine Auto\|Ncap\|SendArp\|Off` | Auto | Auto = 先 Ncap, 不可用再降级 SendARP(原因会打印出来) |
+| `-ArpRate` / `-ArpRetries` | 1000 / 2 | 每秒请求数 / 每个地址发几轮 |
+| `-ArpSettleMs` | 1000 | 收尾静默窗口: 最后一次应答后再等这么久, 没有新应答就结束 |
+| `-ArpConcurrency` | 128 | SendARP 引擎的并发 |
+| `-ArpInterface` | 自动 | 发包网卡(名称/描述/接口索引/GUID); 默认 = 默认路由出口那张物理网卡 |
+
+- 发包网卡用 .NET 网卡枚举 + 一次不发包的 UDP 路由查询选出, 不依赖 Get-NetAdapter / Get-NetRoute(这两个首次调用各要约 1 秒, 纯属加载开销)
+- 跨网段提示: 目标不在本机直连网段时网关不会代答 ARP, 主动 ARP 对此类目标可能漏报(SendARP 引擎下会打印提示)
+- 全零 MAC 的 ARP 表条目(未解析/不可达状态)不计入
+
+**按 MAC 找设备 IP**(`-TargetMac`): 输入完整地址或厂商前缀(`00-AE-9B-0F-06-70` / `00-AE-9B`, 分隔符随意);
+命中后只对这些 IP 跑后续阶段, 并打印 `命中 N 个: ip=mac`。未命中会列出扫描期间网上自发出现的 ARP 源 MAC 供换一段再试。
+退出码: **0** = 正常 / **1** = 出错 / **2** = MAC 未命中。快扫 bat 启动时会询问 MAC, 并把这个退出码原样返回给调用方。
+
+双击入口: `LanCamScan-快扫.bat`(8 核心端口 + WS-Discovery, 跳过 DNS, 可按 MAC 找设备) / `LanCamScan-慢扫.bat`(全 20 端口 + DNS + ONVIF + RTSP + 深扫 + 弱口令, 需输入 Y 授权)。
 ## 注意事项
 - **仅对自有/已授权网络使用**；高危操作需 `-Authorized` 显式声明
 - Windows 防火墙可能拦截 UDP 多播入站 → WS-Discovery 收不到应答(其余功能不受影响)，首次运行弹防火墙提示请允许

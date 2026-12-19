@@ -4,7 +4,7 @@
     LanCamScan.ps1 - 内网存活主机 & 监控摄像头发现器 (pwsh 7 专用)
 .DESCRIPTION
     多通道取证式扫描, 各证据加权评分输出"摄像头概率":
-      Phase 1: ICMP ping 扫描(获取 TTL, <=64 指向嵌入式系统)
+      Phase 1: 存活发现 = 主动 ARP 扫描(二层直探, 跨网段/禁 ping/IP 层半死的设备都可能应答) + ICMP ping(获取 TTL, <=64 指向嵌入式系统)
       Phase 2: TCP 指纹端口扫描(对全量 IP, 禁 ping 的设备同样能被发现)
       Phase 3: HTTP GET / 指纹(Server/Title 关键词) —— 与 WS-Discovery 后台 job 并行重叠
       Phase 4: RTSP OPTIONS 指纹(响应的 Server 字段常直接暴露厂商)
@@ -17,9 +17,11 @@
     WS-Discovery 用 ThreadJob 后台运行, 与应用层探测时间重叠, 不串行等待。
     进度条为事件驱动(Task.Wait 帧节流), 无业务轮询, 无硬编码延时。
 .EXAMPLE
-    ./LanCamScan.ps1                                      # 默认扫 192.168.1/2/3 三个 /24
+    ./LanCamScan.ps1                                      # 不传 -Networks: 自动扫本机直连网段
     ./LanCamScan.ps1 -Networks '192.168.0'                # 只扫一个网段
     ./LanCamScan.ps1 -Networks '192.168.1.0/24'           # CIDR 写法(仅支持 /24)
+    ./LanCamScan.ps1 -TargetMac 00-AE-9B-0F-06-70         # 按 MAC 找 IP: 只深查命中的设备(未命中 exit 2)
+    ./LanCamScan.ps1 -ArpEngine Ncap                     # 强制原始帧 ARP 引擎(需 Npcap); SendArp = 强制系统 API
     ./LanCamScan.ps1 -DeepScan -Authorized                # [高危·需授权] 对高置信设备补扫全部 65535 TCP 端口
     ./LanCamScan.ps1 -CheckWeakCreds -Authorized          # [高危·需授权] 弱口令字典验证(命中即停, 预算封顶防锁定)
 .NOTES
@@ -28,6 +30,8 @@
     - 弱口令验证存在账号锁定风险: 每设备尝试预算封顶(-MaxCredAttempts, 默认 8), 命中即停, 403 视为已锁定立即中止
     - UDP 端口(1900/161 等)不在 TCP 扫描范围; ONVIF 的 UDP 发现职能已由 WS-Discovery 覆盖
     - 评分是"证据加权启发式", 非精确判定, 最终以人工核验为准
+    - ARP 引擎(迭代5): 装有 Npcap 用原始帧(快且可靠); 否则退回系统 SendARP(对跨网段目标可能漏报, 运行时会提示)
+    - -TargetMac 未命中时 exit 2(与"扫描异常"的 exit 1 区分), 自发 ARP 旁证会一并打印
 #>
 [CmdletBinding()]
 param(
@@ -47,6 +51,15 @@ param(
     [int]$TcpConcurrency = 1024,       # TCP 并发(C# 引擎, 无 runspace 开销, 可放心拉高)
     [int]$HttpConcurrency = 96,        # HTTP/RTSP/ONVIF/DNS 并发(ForEach -Parallel, 受 runspace 内存开销限制, 不宜过大)
     [int]$ProgressFrameMs = 200,       # 进度条 UI 刷新帧间隔(事件等待超时, Task 完成即醒, 非轮询)
+    # ---- 迭代5: 主动 ARP 扫描(Phase 1 存活发现的第一探针, 二层直探) ----
+    [switch]$SkipArpSweep,            # 跳过主动 ARP 扫描(被动 ARP 表贴附仍保留)
+    [ValidateSet('Auto', 'Ncap', 'SendArp', 'Off')][string]$ArpEngine = 'Auto',   # 发包引擎: Auto = 能打开 Npcap 就用原始帧, 否则 SendARP; Ncap/SendArp 强制; Off 等同 SkipArpSweep
+    [string]$TargetMac = '',           # 按 MAC 找 IP: 全地址(00-AE-9B-0F-06-70)或前缀(00-AE-9B); 只有命中的 IP 进入后续阶段, 未命中 exit 2
+    [int]$ArpRate = 1000,              # Ncap 引擎请求帧速率(帧/秒)
+    [int]$ArpRetries = 2,              # Ncap 引擎每 IP 请求轮数(抗单帧丢失)
+    [int]$ArpSettleMs = 1000,          # Ncap 引擎发完后以"最后一条应答"起算的静默窗口(毫秒), 每收到应答重置
+    [int]$ArpConcurrency = 128,        # SendArp 引擎并发(每个无人应答的 IP 约 3 秒)
+    [string]$ArpInterface = '',        # ARP 发包网卡: 名称/描述/接口索引/GUID; 默认 = 默认路由所在的物理网卡
     [switch]$SkipWsDiscovery,          # 跳过 WS-Discovery
     [switch]$SkipHttpProbe,            # 跳过 HTTP 指纹
     [switch]$SkipRtspProbe,            # 跳过 RTSP 指纹
@@ -169,10 +182,13 @@ using System;
 using System.Collections.Concurrent;
 using System.Linq;   // ToList() 扩展方法所在命名空间(ConcurrentBag 无此实例方法)
 using System.Collections.Generic;
+using System.Net;                     // 迭代5: IPAddress(ARP 引擎)
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;  // 迭代5: DllImport / Marshal(pcap 互操作)
+using System.Text;                    // 迭代5: StringBuilder(pcap 错误缓冲)
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -267,6 +283,201 @@ namespace LanScan
                 }
             }
             return Task.WhenAll(tasks.ToArray()).ContinueWith(t => open.ToList());
+        }
+    }
+
+    // ===================== 迭代5: 主动 ARP 引擎 =====================
+    // 单条 ARP 证据. Via: "Reply" = 应答了我们的请求(权威); "Spontaneous" = 网上自发的 ARP 请求(设备自己声称的 IP+MAC, 仅旁证)
+    public sealed class ArpEntry
+    {
+        public string Ip;
+        public string Mac;
+        public string Via;
+    }
+
+    public sealed class ArpResult
+    {
+        public List<ArpEntry> Replies = new List<ArpEntry>();       // 对我们请求的应答(已去重)
+        public List<ArpEntry> Spontaneous = new List<ArpEntry>();   // 自发请求(仅 Ncap 引擎产出; SendARP 引擎为空)
+    }
+
+    public static class Arp
+    {
+        // Npcap 用绝对路径绑定: 机器没装 Npcap 时编译照常, 只在真正调用时抛 DllNotFoundException → PcapProbe 捕获后由 PS 侧降级
+        const string PcapDll = @"C:\Windows\System32\Npcap\wpcap.dll";
+        [DllImport("iphlpapi.dll")] static extern uint SendARP(uint destIp, uint srcIp, byte[] mac, ref uint macLen);
+        [DllImport(PcapDll, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr pcap_open_live(string source, int snaplen, int promisc, int toMs, StringBuilder errbuf);
+        [DllImport(PcapDll, CallingConvention = CallingConvention.Cdecl)] static extern int pcap_next_ex(IntPtr p, out IntPtr hdr, out IntPtr data);
+        [DllImport(PcapDll, CallingConvention = CallingConvention.Cdecl)] static extern int pcap_sendpacket(IntPtr p, byte[] buf, int size);
+        [DllImport(PcapDll, CallingConvention = CallingConvention.Cdecl)] static extern void pcap_close(IntPtr p);
+
+        static string MacStr(byte[] b, int o) { return string.Format("{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}", b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5]); }
+        static string IpStr(byte[] b, int o) { return string.Format("{0}.{1}.{2}.{3}", b[o], b[o + 1], b[o + 2], b[o + 3]); }
+        static byte[] ParseMac(string mac) { var p = mac.Split(':', '-'); var r = new byte[6]; for (int i = 0; i < 6; i++) { r[i] = Convert.ToByte(p[i], 16); } return r; }
+        static byte[] ParseIp(string ip) { var p = ip.Split('.'); var r = new byte[4]; for (int i = 0; i < 4; i++) { r[i] = byte.Parse(p[i]); } return r; }
+        static bool Eq(byte[] a, byte[] b, int o, int n) { for (int i = 0; i < n; i++) { if (a[i] != b[o + i]) { return false; } } return true; }
+
+        // 42 字节以太网 ARP 请求帧: 广播问 who-has target, 发送方 = 本机网卡 IP/MAC
+        static byte[] BuildRequest(byte[] srcMac, byte[] srcIp, byte[] targetIp)
+        {
+            var f = new byte[42];
+            for (int i = 0; i < 6; i++) { f[i] = 0xFF; }            // 以太网目的 = 广播
+            Buffer.BlockCopy(srcMac, 0, f, 6, 6);                  // 以太网源 = 本机 MAC
+            f[12] = 0x08; f[13] = 0x06;                            // EtherType = ARP
+            f[14] = 0; f[15] = 1;                                   // 硬件类型 = 以太网
+            f[16] = 0x08; f[17] = 0;                                 // 协议类型 = IPv4
+            f[18] = 6; f[19] = 4;                                    // 硬件地址长度 6 / 协议地址长度 4
+            f[20] = 0; f[21] = 1;                                    // 操作 = 请求
+            Buffer.BlockCopy(srcMac, 0, f, 22, 6);                   // ARP 发送方 MAC
+            Buffer.BlockCopy(srcIp, 0, f, 28, 4);                    // ARP 发送方 IP
+            Buffer.BlockCopy(targetIp, 0, f, 38, 4);                // ARP 目标 IP(目标 MAC 保持全零 = 询问)
+            return f;
+        }
+
+        // 试打开 pcap 设备: 成功返回 null, 失败返回错误文本(未装 Npcap 的 DllNotFoundException 也落在文本里)
+        public static string PcapProbe(string devName)
+        {
+            try
+            {
+                var err = new StringBuilder(256);
+                var p = pcap_open_live(devName, 64, 0, 100, err);
+                if (p == IntPtr.Zero) { return "pcap_open_live: " + err; }
+                pcap_close(p);
+                return null;
+            }
+            catch (Exception e) { return e.GetBaseException().Message; }
+        }
+
+        // pcap_pkthdr.caplen 偏移自动判定: 32 位 timeval(WinPcap 兼容布局, 本机实测)在偏移 8, 64 位 timeval 在偏移 16;
+        // 判据 = caplen 与紧随的 len 相等且落在以太网帧合理范围内
+        static int CapLen(IntPtr h)
+        {
+            int c8 = Marshal.ReadInt32(h, 8), l8 = Marshal.ReadInt32(h, 12);
+            if (c8 == l8 && c8 >= 0 && c8 <= 65536) { return c8; }
+            int c16 = Marshal.ReadInt32(h, 16), l16 = Marshal.ReadInt32(h, 20);
+            if (c16 == l16 && c16 >= 0 && c16 <= 65536) { return c16; }
+            return -1;
+        }
+
+        // SendARP 引擎(兜底, 零依赖): 并发背压与 PingSweepAsync 同构; 每个无人应答 IP 约 3 秒(系统内部重试)
+        // 已知边界(2026-12 实测): 对跨网段 IP 照发请求, 但对真实跨网段应答是否接收未验证 → 跨网段可能漏报
+        public static Task<ArpResult> SendArpSweepAsync(string[] ips, int concurrency, ScanProgress prog)
+        {
+            var bag = new ConcurrentBag<ArpEntry>();
+            var sem = new SemaphoreSlim(Math.Max(1, concurrency), Math.Max(1, concurrency));
+            var tasks = new List<Task>(ips.Length);
+            foreach (var ip in ips)
+            {
+                var target = ip;
+                sem.Wait();
+                tasks.Add(Task.Run(() =>
+                {
+                    try
+                    {
+                        // destIp 按内存原样传递 = 网络字节序, GetAddressBytes 直接 ToUInt32 即可(本机实测 rc=0 取到 MAC); srcIp=0 由系统选源地址
+                        var bytes = IPAddress.Parse(target).GetAddressBytes();
+                        byte[] mac = new byte[8]; uint len = 8;
+                        uint rc = SendARP(BitConverter.ToUInt32(bytes, 0), 0, mac, ref len);
+                        if (rc == 0 && len >= 6) { bag.Add(new ArpEntry { Ip = target, Mac = MacStr(mac, 0), Via = "Reply" }); }
+                    }
+                    catch { }   // 解析失败/网络错误 = 无应答, 属正常结果
+                    finally { sem.Release(); Interlocked.Increment(ref prog.Done); }
+                }));
+            }
+            return Task.WhenAll(tasks.ToArray()).ContinueWith(t => new ArpResult { Replies = bag.ToList() });
+        }
+
+        public static Task<ArpResult> PcapSweepAsync(string devName, string srcIp, string srcMac, string[] ips, int ratePerSec, int rounds, int settleMs, ScanProgress prog)
+        {
+            return Task.Run(() => PcapSweep(devName, srcIp, srcMac, ips, ratePerSec, rounds, settleMs, prog));
+        }
+
+        // Ncap 引擎: 原始帧直出 + 同网卡旁路收帧.
+        // 发送节奏: "应发数 = 已流逝时间 × 速率"按时间表补发, 不依赖 Sleep 精度, 不忙等; rounds 轮轮转, 抗单帧丢失
+        // 收尾: 发完后进入静默窗口 settleMs, 每收到一条新应答重置窗口(事件驱动, 无固定等待)
+        public static ArpResult PcapSweep(string devName, string srcIp, string srcMac, string[] ips, int ratePerSec, int rounds, int settleMs, ScanProgress prog)
+        {
+            var res = new ArpResult();
+            var err = new StringBuilder(256);
+            var rx = pcap_open_live(devName, 64, 0, 100, err);   // 非混杂: 广播请求 + 发给本机的单播应答都收得到
+            if (rx == IntPtr.Zero) { throw new InvalidOperationException("pcap_open_live(收) 失败: " + err); }
+            IntPtr tx = IntPtr.Zero;
+            try
+            {
+                tx = pcap_open_live(devName, 64, 0, 100, err);   // 收/发各用独立句柄: pcap 句柄非线程安全
+                if (tx == IntPtr.Zero) { throw new InvalidOperationException("pcap_open_live(发) 失败: " + err); }
+                var myMac = ParseMac(srcMac);
+                var myIp = ParseIp(srcIp);
+                var targetSet = new HashSet<string>(ips);
+                var targetBytes = new byte[ips.Length][];
+                for (int i = 0; i < ips.Length; i++) { targetBytes[i] = ParseIp(ips[i]); }
+                var seen = new HashSet<string>();                 // 应答去重(多轮请求会收到重复应答)
+                var spont = new Dictionary<string, ArpEntry>();   // 自发请求按 MAC 去重
+                var gate = new object();
+                var replyEvt = new AutoResetEvent(false);
+                int stop = 0;
+                var rxThread = new Thread(() =>
+                {
+                    while (Volatile.Read(ref stop) == 0)
+                    {
+                        IntPtr h, d;
+                        int r = pcap_next_ex(rx, out h, out d);
+                        if (r < 0) { Thread.Sleep(50); }            // 读错误: 别空转, 等 stop
+                        if (r != 1 || h == IntPtr.Zero || d == IntPtr.Zero) { continue; }   // 0 = 100ms 超时继续等
+                        int n = CapLen(h);
+                        if (n < 42) { continue; }
+                        var b = new byte[n];
+                        Marshal.Copy(d, b, 0, n);
+                        if (b[12] != 0x08 || b[13] != 0x06) { continue; }       // 只看 ARP
+                        int op = (b[20] << 8) | b[21];
+                        string sIp = IpStr(b, 28), sMac = MacStr(b, 22);
+                        if (op == 2)
+                        {
+                            // 只认"发给我们本机网卡、且是我们请求过的目标"的应答, 排除网上无关/伪造应答
+                            if (!targetSet.Contains(sIp) || !Eq(myMac, b, 32, 6) || !Eq(myIp, b, 38, 4)) { continue; }
+                            lock (gate) { if (seen.Add(sIp)) { res.Replies.Add(new ArpEntry { Ip = sIp, Mac = sMac, Via = "Reply" }); } }
+                            replyEvt.Set();
+                        }
+                        else if (op == 1)
+                        {
+                            // 自发请求旁证: 排除本机自己发出的请求(Npcap 默认能抓到本机出帧)
+                            if (Eq(myMac, b, 6, 6)) { continue; }
+                            lock (gate) { if (!spont.ContainsKey(sMac)) { spont[sMac] = new ArpEntry { Ip = sIp, Mac = sMac, Via = "Spontaneous" }; } }
+                        }
+                    }
+                });
+                rxThread.IsBackground = true;
+                rxThread.Start();
+
+                long sent = 0;
+                long total = (long)ips.Length * Math.Max(1, rounds);
+                double perMs = Math.Max(1, ratePerSec) / 1000.0;    // 帧/毫秒
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                bool sendOk = true;
+                while (sent < total && sendOk)
+                {
+                    long due = (long)(clock.Elapsed.TotalMilliseconds * perMs);   // 按时间表此刻应已发出的帧数
+                    if (due <= sent) { Thread.Sleep(1); continue; }               // 未到下一帧时刻: 1ms 让出 CPU
+                    while (sent < due && sent < total)
+                    {
+                        int rc = pcap_sendpacket(tx, BuildRequest(myMac, myIp, targetBytes[(int)(sent % ips.Length)]), 42);
+                        if (rc != 0) { sendOk = false; break; }                     // 发送失败: 立即停发, 交给上层降级
+                        sent++;
+                        Interlocked.Increment(ref prog.Done);
+                    }
+                }
+                if (!sendOk) { throw new InvalidOperationException("pcap_sendpacket 发送失败(已发 " + sent + "/" + total + " 帧)"); }
+                while (replyEvt.WaitOne(Math.Max(0, settleMs))) { }               // 静默窗口: 有应答就重置, 超时才结束
+                Volatile.Write(ref stop, 1);
+                rxThread.Join(1500);
+                res.Spontaneous.AddRange(spont.Values);
+                return res;
+            }
+            finally
+            {
+                pcap_close(rx);
+                if (tx != IntPtr.Zero) { pcap_close(tx); }
+            }
         }
     }
 
@@ -372,10 +583,109 @@ function Get-DeviceArpTable {
     foreach ($line in $out) {
         if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})\s+(\S+)') {
             $ip = $Matches[1]; $mac = ($Matches[2] -replace ':', '-').ToLower()
-            if (-not $map.ContainsKey($ip)) { $map[$ip] = $mac }
+            if ($mac -eq '00-00-00-00-00-00') { continue }   # 迭代5: 全零 MAC = 未解析(Unreachable/Incomplete)条目, 不是网卡应答; 主动扫描与普通探测都会留下此类条目
+            $map[$ip] = $mac
         }
     }
+    if ($script:ArpNic -and $script:ArpNic.Ip) { $map[$script:ArpNic.Ip] = ($script:ArpNic.Mac -replace ':', '-').ToLower() }   # 迭代5: 本机自身 IP 不在系统 ARP 表里(没人替本机回 ARP), 用发包网卡的已知 MAC 补上, 本机那行不再空 MAC
     return $map
+}
+
+function Get-NicIPv4 {
+    <# 迭代5: 网卡的单播 IPv4 → 字符串数组(排除 169.254 自动私有地址与 127 环回); 取不到返回空数组 #>
+    param([Parameter(Mandatory)][System.Net.NetworkInformation.NetworkInterface]$Nic)
+    try {
+        return @($Nic.GetIPProperties().UnicastAddresses | Where-Object { "$($_.Address.AddressFamily)" -eq 'InterNetwork' -and $_.Address.ToString() -notlike '169.254.*' -and $_.Address.ToString() -notlike '127.*' } | ForEach-Object { $_.Address.ToString() })
+    } catch { return @() }
+}
+
+function Select-ArpInterface {
+    <# 迭代5: 选 ARP 发包网卡 → @{ Ip; Mac; Dev; Name; Index }; 找不到返回 $null.
+        数据源 = .NET NetworkInterface(实测 41ms 拿全量); 不用 Get-NetAdapter/Get-NetRoute: 这类 CIM 封装首次调用各要 0.8~1.1 秒, 纯属模块加载开销(2026-12 实测).
+        默认 = 默认路由出口所在的那张物理网卡(多网卡主机取主网卡): 往公网地址 connect 一个 UDP 套接字(不发包), 读本端地址即出口 IP(实测 14ms);
+        没有默认路由(纯内网)时出口 IP 取不到, 退化为排序在首的物理网卡.
+        默认只看物理网卡: 状态 Up + 类型 以太网/无线 + 描述不含 虚拟/Npcap/环回/TAP 等关键字(本机实测: WSL 虚拟网卡与 Npcap 环回网卡都是 Up 且类型为以太网, 只能靠描述排除).
+        -ArpInterface 可按 名称/描述/接口索引/GUID 指定(此时不排虚拟网卡, 也不限类型).
+        Dev = Npcap 设备名 \Device\NPF_{GUID}, GUID 取 NetworkInterface.Id(自带花括号, 先剥再统一加; 本机实测与 Get-NetAdapter 的 InterfaceGuid 相同). #>
+    param([string]$Want = '')
+    $all = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { "$($_.OperationalStatus)" -eq 'Up' })
+    if ($Want) {
+        $guidWant = $Want -replace '[{}]', ''
+        $all = @($all | Where-Object {
+            $a = $_
+            $idx = -1
+            try { $idx = $a.GetIPProperties().GetIPv4Properties().Index } catch { }
+            $a.Name -eq $Want -or $a.Description -eq $Want -or "$idx" -eq $Want -or ($a.Id -replace '[{}]', '') -eq $guidWant
+        })
+        if ($all.Count -eq 0) { throw ("-ArpInterface 没匹配到任何 Up 状态网卡: '{0}' (可按 名称/描述/接口索引/GUID 指定, 用 Get-NetAdapter 查看)" -f $Want) }
+    } else {
+        $all = @($all | Where-Object { "$($_.NetworkInterfaceType)" -in 'Ethernet', 'Wireless80211' -and $_.Description -notmatch 'Virtual|Npcap|Loopback|TAP|TUN|Wintun|Hyper-V|Bluetooth|Kernel Debug' })
+    }
+    $exitIp = ''
+    try {
+        $udp = [System.Net.Sockets.Socket]::new([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+        try { $udp.Connect('8.8.8.8', 53); $exitIp = $udp.LocalEndPoint.Address.ToString() } finally { $udp.Close() }
+    } catch { $exitIp = '' }   # 没有默认路由等情况: 取不到就按网卡顺序
+    $cands = @(for ($i = 0; $i -lt $all.Count; $i++) {
+        $a = $all[$i]
+        $macRaw = $a.GetPhysicalAddress().ToString()
+        $ips = @(Get-NicIPv4 $a)
+        if ($macRaw -eq '000000000000' -or $ips.Count -eq 0) { continue }   # 无 MAC / 无 IPv4 地址的适配器发不了 ARP 请求
+        [pscustomobject]@{ Mac = [regex]::Replace($macRaw, '(..)(?!$)', '$1:'); Adapter = $a; Order = $i; Rank = $(if ($exitIp -and ($ips -contains $exitIp)) { 0 } else { 1 }); Ip = $(if ($exitIp -and ($ips -contains $exitIp)) { $exitIp } else { $ips[0] }) }   # Mac 每两位加冒号: 2CF05D74848A → 2C:F0:5D:74:84:8A
+    })
+    $pick = $cands | Sort-Object Rank, Order | Select-Object -First 1
+    if (-not $pick) { return $null }
+    $ifIndex = -1
+    try { $ifIndex = $pick.Adapter.GetIPProperties().GetIPv4Properties().Index } catch { }
+    return @{ Ip = $pick.Ip; Mac = $pick.Mac; Dev = ('\Device\NPF_{' + ($pick.Adapter.Id -replace '[{}]', '') + '}'); Name = $pick.Adapter.Name; Index = $ifIndex }
+}
+
+function Invoke-ArpSweep {
+    <# 迭代5: 主动 ARP 扫描调度(外壳). 返回 @{ Engine; Replies(ip→mac 哈希表); Spontaneous(数组); Note }.
+        引擎候选顺序: Ncap = 原始帧; SendArp = 系统 SendARP; Auto = 先 Ncap, 打不开或运行期异常再降级 SendArp(只降一次, 原因记入 Note).
+        强制 -ArpEngine Ncap 时不可用直接抛错(用户点名要它); 跨网段漏报提示由调用方按 Engine 打印 #>
+    param([string]$Engine, $Nic, [string[]]$Ips, [int]$Rate, [int]$Retries, [int]$SettleMs, [int]$Concurrency, [int]$FrameMs)
+    $queue = [System.Collections.Generic.Queue[string]]::new()
+    if ($Engine -eq 'Ncap') { $queue.Enqueue('Ncap') }
+    elseif ($Engine -eq 'SendArp') { $queue.Enqueue('SendArp') }
+    else { $queue.Enqueue('Ncap'); $queue.Enqueue('SendArp') }
+    $note = ''
+    while ($queue.Count -gt 0) {
+        $eng = $queue.Dequeue()
+        $prog = [LanScan.ScanProgress]::new()
+        $task = $null
+        if ($eng -eq 'Ncap') {
+            $pcapErr = [LanScan.Arp]::PcapProbe($Nic.Dev)
+            if ($null -ne $pcapErr) {
+                if ($Engine -eq 'Ncap') { throw ("-ArpEngine Ncap 不可用: {0} (Npcap: https://npcap.com)" -f $pcapErr) }
+                $note = 'Npcap 不可用({0}), 降级为系统 SendARP' -f $pcapErr
+                continue
+            }
+            $prog.Total = $Ips.Length * [Math]::Max(1, $Retries)
+            $task = [LanScan.Arp]::PcapSweepAsync($Nic.Dev, $Nic.Ip, $Nic.Mac, $Ips, $Rate, $Retries, $SettleMs, $prog)
+        } else {
+            $prog.Total = $Ips.Length
+            $task = [LanScan.Arp]::SendArpSweepAsync($Ips, $Concurrency, $prog)
+        }
+        try {
+            # 进度条 = Task.Wait 帧节流, 任务完成即醒(与 ICMP/TCP 阶段同款), 非轮询
+            while (-not $task.Wait($FrameMs)) {
+                $d = [int]$prog.Done
+                $status = if ($d -ge $prog.Total) { '收尾: 等尾包(静默窗口)' } else { '{0} / {1}' -f $d, $prog.Total }
+                Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Status ('Phase 1/6: 存活发现 — ARP 主动扫描({0}) {1}' -f $eng, $status) -PercentComplete ([Math]::Min(8, [int]($d * 8 / [Math]::Max(1, $prog.Total))))
+                Write-Progress -Id 7 -ParentId 0 -Activity ('ARP 主动扫描({0} 引擎, 网卡 {1} {2})' -f $eng, $Nic.Name, $Nic.Ip) -Status $status -PercentComplete ([Math]::Min(100, [int]($d * 100 / [Math]::Max(1, $prog.Total))))
+            }
+            $res = $task.Result
+            Write-Progress -Id 7 -Activity 'ARP 主动扫描' -Completed
+            $replies = @{}
+            foreach ($e in $res.Replies) { $replies[$e.Ip] = ($e.Mac -replace ':', '-').ToLower() }   # 主动应答的 MAC 归一成与被动表同一书写(小写 xx-xx): 两来源汇入同一张表, 总表与 CSV 不再两种格式混排
+            return @{ Engine = $eng; Replies = $replies; Spontaneous = @($res.Spontaneous); Note = $note }
+        } catch {
+            Write-Progress -Id 7 -Activity 'ARP 主动扫描' -Completed
+            if ($Engine -eq 'Ncap' -or $queue.Count -eq 0) { throw }
+            $note = 'Ncap 引擎运行异常({0}), 降级为系统 SendARP' -f $_.Exception.Message
+        }
+    }
 }
 
 function Start-CamBeaconListener {
@@ -637,7 +947,56 @@ $beaconJob = Start-CamBeaconListener -Port 3001 -WindowSec 1200
 if ($beaconJob) { Write-Host '被动信标监听: UDP 3001 后台进行中(收尾时收割)' -ForegroundColor DarkGray }
 Write-Host ('=' * 78)
 
-Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Status 'Phase 1/6: ICMP 扫描' -PercentComplete 8
+# ---- 迭代5: 主动 ARP 扫描(Phase 1 存活发现的第一探针, 二层直探) ----
+# 跨网段 / 禁 ping / IP 层半死的设备都可能在网卡层应答 ARP; $arpProbe 在"ARP 差集收割"处与被动表合并(主动优先), 再经原有贴附/评分通道生效
+$arpProbe = @{}            # ip → mac(对我们请求的应答)
+$arpSpont = @()            # 网上自发 ARP 请求(仅 Ncap 引擎产出; 只作 -TargetMac 旁证, 不进设备表)
+$arpSweepDone = $false     # 本轮是否真的做过主动扫描
+if (-not $SkipArpSweep -and $ArpEngine -ne 'Off') {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $arpNic = Select-ArpInterface -Want $ArpInterface
+    $script:ArpNic = $arpNic   # 迭代5: 存到脚本级变量, 供 Get-DeviceArpTable 给本机自身 IP 补 MAC(该函数按早/晚快照被多次调用, 走脚本级变量免逐处传参)
+    if (-not $arpNic) { throw '找不到可用于 ARP 发包的网卡(需要一张 Up 状态且有 IPv4 的网卡): 用 -ArpInterface 指定, 或 -SkipArpSweep 跳过主动 ARP' }
+    $arpRes = Invoke-ArpSweep -Engine $ArpEngine -Nic $arpNic -Ips $ipArray -Rate $ArpRate -Retries $ArpRetries -SettleMs $ArpSettleMs -Concurrency $ArpConcurrency -FrameMs $ProgressFrameMs
+    Write-Progress -Id 7 -Activity 'ARP 主动扫描' -Completed
+    if ($arpRes.Note) { Write-Host ('[ARP] {0}' -f $arpRes.Note) -ForegroundColor Yellow }
+    $arpProbe = $arpRes.Replies
+    $arpSpont = @($arpRes.Spontaneous)
+    $arpSweepDone = $true
+    if ($arpRes.Engine -eq 'SendArp') {
+        # SendARP 对跨网段目标的应答接收未经验证(2026-12 实测: 请求发得出, 收不收没有真机能验证), 明说防误读
+        $localPrefixes = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { "$($_.OperationalStatus)" -eq 'Up' } | ForEach-Object { Get-NicIPv4 $_ } | ForEach-Object { ($_ -split '\.')[0..2] -join '.' })   # 本机直连网段前缀(.NET 枚举, 不走 CIM)
+        $offSubnet = @($prefixes | Where-Object { $_ -notin $localPrefixes })
+        if ($offSubnet.Count -gt 0) { Write-Host ('[ARP] 注意: 目标 {0} 不在本机直连网段, SendARP 引擎对此类目标可能漏报(安装 Npcap 可改用原始帧引擎)' -f ($offSubnet -join ', ')) -ForegroundColor Yellow }
+    }
+    $sw.Stop()
+    Write-Host ('[ARP] 主动扫描: {0} 引擎, 网卡 {1}({2}) → {3} / {4} 个 IP 应答    ({5:F1}s)' -f $arpRes.Engine, $arpNic.Name, $arpNic.Ip, $arpProbe.Count, $ipArray.Length, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkCyan
+} else {
+    Write-Host ('[ARP] 主动扫描: 已跳过({0})' -f $(if ($SkipArpSweep) { '-SkipArpSweep' } else { '-ArpEngine Off' })) -ForegroundColor DarkCyan
+}
+
+# ---- 迭代5: 按 MAC 定位 IP(-TargetMac): 只有命中的 IP 进入后续 ICMP/TCP/应用层阶段 ----
+if ($TargetMac) {
+    $want = ($TargetMac -replace '[^0-9A-Fa-f]', '').ToUpper()
+    if ($want.Length -lt 6 -or $want.Length % 2 -ne 0 -or $want.Length -gt 12) { throw ("-TargetMac 格式不对: '{0}' (示例: 00-AE-9B-0F-06-70 全地址, 或 00-AE-9B 厂商前缀)" -f $TargetMac) }
+    $srcMap = if ($arpSweepDone) { $arpProbe } else { Get-DeviceArpTable }   # 没做主动扫描只能查被动 ARP 表
+    $ipSetMac = [System.Collections.Generic.HashSet[string]]::new([string[]]$ipArray)
+    $hits = @($srcMap.Keys | Where-Object { $ipSetMac.Contains($_) -and (([string]$srcMap[$_]) -replace '[^0-9A-Fa-f]', '').ToUpper().StartsWith($want) } | Sort-Object { [version]$_ })
+    if ($hits.Count -eq 0) {
+        Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Completed
+        Write-Host ''
+        Write-Host ('[MAC] 未命中: MAC 片段 {0} 在目标范围({1} 个地址)内没有应答(来源: {2})' -f $want, $ipArray.Length, $(if ($arpSweepDone) { '主动 ARP 应答' } else { '被动 ARP 表' })) -ForegroundColor Yellow
+        foreach ($s in @($arpSpont | Where-Object { ($_.Mac -replace '[^0-9A-Fa-f]', '').ToUpper().StartsWith($want) })) {
+            Write-Host ('[MAC] 旁证: 这个 MAC 在网线上自发 ARP 声称 IP {0}, 但没有应答主动请求(可能 IP 层半死, 或声称已过期)' -f $s.Ip) -ForegroundColor Yellow
+        }
+        Write-Host '[MAC] 退出码 2 = 未命中. 可试: 换一段不同的 MAC 片段 / 扩大 -Networks / 去掉 -TargetMac 看全网段' -ForegroundColor Yellow
+        exit 2
+    }
+    Write-Host ('[MAC] 命中 {0} 个: {1}    (后续阶段只扫这些 IP)' -f $hits.Count, (($hits | ForEach-Object { '{0}={1}' -f $_, $srcMap[$_] }) -join '  ')) -ForegroundColor Cyan
+    $ipArray = [string[]]$hits
+}
+
+Write-Progress -Id 0 -Activity 'LanCamScan 总进度' -Status 'Phase 1/6: 存活发现 — ICMP ping' -PercentComplete 8
 
 # ---- Phase 1: ICMP 扫描(C# 引擎) ----
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -646,12 +1005,12 @@ $prog1.Total = $ipArray.Length
 $pingTask = [LanScan.Engine]::PingSweepAsync($ipArray, $PingTimeoutMs, $PingConcurrency, $prog1)
 while (-not $pingTask.Wait($ProgressFrameMs)) {
     $d = [int]$prog1.Done
-    Write-Progress -Id 1 -ParentId 0 -Activity 'Phase 1/6: ICMP ping 扫描' -Status ('{0} / {1}' -f $d, $prog1.Total) -PercentComplete ([Math]::Min(100, [int]($d * 100 / [Math]::Max(1, $prog1.Total))))
+    Write-Progress -Id 1 -ParentId 0 -Activity 'Phase 1/6: 存活发现 — ICMP ping' -Status ('{0} / {1}' -f $d, $prog1.Total) -PercentComplete ([Math]::Min(100, [int]($d * 100 / [Math]::Max(1, $prog1.Total))))
 }
 $pingAlive = @($pingTask.Result)
 $sw.Stop()
-Write-Progress -Id 1 -Activity 'Phase 1/6: ICMP ping 扫描' -Completed
-Write-Host ('[1/6] ICMP 扫描: 存活 {0} / {1}    ({2:F1}s)' -f $pingAlive.Count, $ipArray.Length, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkCyan
+Write-Progress -Id 1 -Activity 'Phase 1/6: 存活发现 — ICMP ping' -Completed
+Write-Host ('[1/6] 存活发现: ICMP 存活 {0} / {1}    ({2:F1}s)' -f $pingAlive.Count, $ipArray.Length, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkCyan
 
 # ---- 迭代4-N: ARP 早快照(Phase 1 全网段 ping 刚触发 ARP 解析, 趁新鲜先拍; 半死设备条目在 Windows 上过期较快) ----
 $arpEarly = Get-DeviceArpTable
@@ -973,21 +1332,26 @@ if ($wsJob) {
 }
 
 # ---- 迭代4-N: ARP 差集收割(半死①) + 被动信标收割(半死②) ----
-# ARP 双读合并: 早快照(新鲜)+晚快照(此时); 只取目标网段内条目(跨网段条目 MAC 是网关的, 不可信)
+# ARP 三读合并: 早快照(新鲜) + 晚快照(此时) + 迭代5 主动应答(优先级最高: 对我们请求的直接应答, 不经网关、不依赖缓存);
+# 只取目标范围内的条目(被动表里跨网段条目的 MAC 是网关的, 不可信; 主动应答不受此限).
+# 不丢弃"主动探过但没应答"的被动条目: 发了两轮仍不回、却在本机 ARP 表有真实 MAC 的, 正是"网卡活但不理请求"的半死候选
 $arpLate = Get-DeviceArpTable
 $arpMap = @{}
 foreach ($k in @($arpEarly.Keys)) { $arpMap[$k] = $arpEarly[$k] }
 foreach ($k in @($arpLate.Keys)) { if (-not $arpMap.ContainsKey($k)) { $arpMap[$k] = $arpLate[$k] } }
+foreach ($k in @($arpProbe.Keys)) { $arpMap[$k] = $arpProbe[$k] }
 $ipSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$ipArray)
 $arpTarget = @{}
 foreach ($k in @($arpMap.Keys)) { if ($ipSet.Contains($k)) { $arpTarget[$k] = $arpMap[$k] } }
+$arpProbeInTarget = @($arpProbe.Keys | Where-Object { $ipSet.Contains($_) }).Count   # 主动应答里落在目标范围内的条目数(-TargetMac 收窄后可小于主动应答总数)
+$arpPassiveOnly = @($arpTarget.Keys | Where-Object { -not $arpProbe.ContainsKey($_) }).Count   # 只靠被动表成立的条目数(统计用)
 
 $beaconFrames = @()
 if ($beaconJob) {
     $beaconFrames = @($beaconJob | Receive-Job -ErrorAction SilentlyContinue)
     Remove-Job $beaconJob -Force -ErrorAction SilentlyContinue
 }
-Write-Host ('[ARP] ARP 表: 目标网段内 {0} 条    (半死①: 在表但 ICMP+指纹端口均无响应)' -f $arpTarget.Count) -ForegroundColor DarkCyan
+Write-Host ('[ARP] ARP: 主动应答 {0}(目标范围内 {3}) + 仅被动表 {1} → 目标范围内共 {2} 条    (半死①: 在表但 ICMP+指纹端口均无响应)' -f $arpProbe.Count, $arpPassiveOnly, $arpTarget.Count, $arpProbeInTarget) -ForegroundColor DarkCyan
 Write-Host ('[BCN] 被动信标: {0} 帧    (半死②: 只发广播不回单播, 常规扫描器盲区)' -f $beaconFrames.Count) -ForegroundColor DarkCyan
 
 # ---- 汇总: 构建设备记录 ----
